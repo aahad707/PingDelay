@@ -1,4 +1,4 @@
-Ping Delay v2 - build with GitHub Actions
+Ping Delay v2.1 - build with GitHub Actions
 
 1) Extract this zip over your existing PingDelay folder (overwrite files).
 2) In Termux:  cd /sdcard/Download/PingDelay
