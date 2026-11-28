@@ -21,6 +21,9 @@ object NetShell {
     private var writer: BufferedWriter? = null
     private var reader: BufferedReader? = null
 
+    @Volatile
+    private var ipBlocked = false
+
     // '~' is replaced with '$' (keeps the Kotlin source free of escaping).
     private val INIT = """
 nd_list() {
@@ -50,6 +53,42 @@ nd_clear() {
     tc qdisc del dev ~i root >/dev/null 2>&1
   done
   return 0
+}
+ipx() {
+  t=~1
+  shift
+  ~t -w "~@" >/dev/null 2>&1 || ~t "~@" >/dev/null 2>&1
+}
+nd_ipt_off() {
+  for c in INPUT OUTPUT; do
+    while iptables -D ~c -j ND_BLOCK >/dev/null 2>&1; do :; done
+    while ip6tables -D ~c -j ND_BLOCK >/dev/null 2>&1; do :; done
+  done
+  for t in iptables ip6tables; do
+    ~t -F ND_BLOCK >/dev/null 2>&1
+    ~t -X ND_BLOCK >/dev/null 2>&1
+  done
+  return 0
+}
+nd_ipt_on() {
+  nd_ipt_off
+  r=1
+  for t in iptables ip6tables; do
+    ipx ~t -N ND_BLOCK || continue
+    ipx ~t -A ND_BLOCK -i lo -j RETURN
+    ipx ~t -A ND_BLOCK -o lo -j RETURN
+    ipx ~t -A ND_BLOCK -j DROP
+    ipx ~t -I INPUT 1 -j ND_BLOCK
+    ipx ~t -I OUTPUT 1 -j ND_BLOCK && r=0
+  done
+  return ~r
+}
+nd_block() {
+  nd_apply 'loss 100%'
+  a=~?
+  nd_ipt_on
+  b=~?
+  [ "~a" = 0 ] || [ "~b" = 0 ]
 }
 exec 2>&1
 """.trimIndent().replace('~', '$')
@@ -121,7 +160,8 @@ exec 2>&1
 
     /** Opens the root shell ahead of time so the first tap is instant too. */
     fun warmUp() {
-        su("true")
+        su("nd_ipt_off")
+        ipBlocked = false
     }
 
     fun shutdown() {
@@ -134,14 +174,28 @@ exec 2>&1
     }
 
     /** Adds an outgoing delay. Returns true if at least one interface accepted it. */
-    fun enable(ms: Int): Boolean = su("nd_apply 'delay ${ms}ms'").first == 0
+    fun enable(ms: Int): Boolean {
+        val cmd = (if (ipBlocked) "nd_ipt_off; " else "") + "nd_apply 'delay ${ms}ms'"
+        val ok = su(cmd).first == 0
+        if (ok) ipBlocked = false
+        return ok
+    }
 
-    /** No Internet: drops all outgoing packets on every interface (Wi-Fi and mobile data). */
-    fun blockAll(): Boolean = su("nd_apply 'loss 100%'").first == 0
+    /**
+     * No Internet: drops all packets in both directions (Wi-Fi and mobile data).
+     * Outgoing traffic is dropped by tc, and incoming plus outgoing by iptables,
+     * so a running call stops at once instead of playing on for a few seconds.
+     */
+    fun blockAll(): Boolean {
+        ipBlocked = true
+        return su("nd_block").first == 0
+    }
 
     /** Removes delay / block. Internet goes back to normal. */
-    fun disableAll(): String {
-        val (_, out) = su("nd_list; nd_clear")
+    fun disableAll(force: Boolean = false): String {
+        val cmd = if (ipBlocked || force) "nd_list; nd_clear; nd_ipt_off" else "nd_list; nd_clear"
+        val (_, out) = su(cmd)
+        ipBlocked = false
         return if (out.isBlank()) "No network interface found"
         else "Cleared on: " + out.trim().split(Regex("\\s+")).joinToString(", ")
     }

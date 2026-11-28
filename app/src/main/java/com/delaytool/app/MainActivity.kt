@@ -288,7 +288,7 @@ class MainActivity : Activity() {
         c.addView(button("Force Reset (Delay / No Net)", fieldColor) {
             out.text = "Resetting..."
             Thread {
-                val r = NetShell.disableAll()
+                val r = NetShell.disableAll(true)
                 runOnUiThread { out.text = r }
             }.start()
         }, lp2)

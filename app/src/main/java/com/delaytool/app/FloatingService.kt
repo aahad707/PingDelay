@@ -121,7 +121,7 @@ class FloatingService : Service() {
         hidePanel()
         for (i in 1..5) removeBall(i)
         io.execute {
-            NetShell.disableAll()
+            NetShell.disableAll(true)
             NetShell.shutdown()
         }
         io.shutdown()
