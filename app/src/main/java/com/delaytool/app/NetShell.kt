@@ -1,55 +1,149 @@
 package com.delaytool.app
 
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+
+/**
+ * Root shell helper.
+ *
+ * Speed: one persistent `su` shell is kept open, so a tap does not spawn a new
+ * process, and all interface handling runs inside that shell in one command.
+ */
 object NetShell {
 
-    fun su(cmd: String): Pair<Int, String> {
+    private const val MARK = "__NDRC__"
+    private val lock = Any()
+
+    private var proc: Process? = null
+    private var writer: BufferedWriter? = null
+    private var reader: BufferedReader? = null
+
+    // '~' is replaced with '$' (keeps the Kotlin source free of escaping).
+    private val INIT = """
+nd_list() {
+  L=""
+  for i in ~(ls /sys/class/net); do
+    case "~i" in
+      *ipa*|*ctl*|*mhi*) ;;
+      wlan*|rmnet_data*|rmnet*|ccmni*|seth*|v4-rmnet*|eth*|ap*) L="~L ~i" ;;
+    esac
+  done
+  d=~(ip route get 8.8.8.8 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+  case "~d" in
+    ""|lo) ;;
+    *) case " ~L " in *" ~d "*) ;; *) L="~L ~d" ;; esac ;;
+  esac
+  echo ~L
+}
+nd_apply() {
+  r=1
+  for i in ~(nd_list); do
+    tc qdisc replace dev ~i root netem ~1 >/dev/null 2>&1 && r=0
+  done
+  return ~r
+}
+nd_clear() {
+  for i in ~(nd_list); do
+    tc qdisc del dev ~i root >/dev/null 2>&1
+  done
+  return 0
+}
+exec 2>&1
+""".trimIndent().replace('~', '$')
+
+    private fun alive(): Boolean {
+        val p = proc ?: return false
         return try {
-            val pb = ProcessBuilder("su", "-c", cmd)
-            pb.redirectErrorStream(true)
-            val p = pb.start()
-            val out = p.inputStream.bufferedReader().readText()
-            val code = p.waitFor()
-            Pair(code, out.trim())
-        } catch (e: Exception) {
-            Pair(-1, e.message ?: "error")
+            p.exitValue()
+            false
+        } catch (e: IllegalThreadStateException) {
+            true
         }
     }
 
-    private val ifaceRegex = Regex("^(wlan|rmnet_data|rmnet|ccmni|seth|v4-rmnet|eth|ap).*")
+    private fun close() {
+        try { writer?.close() } catch (_: Exception) {}
+        try { proc?.destroy() } catch (_: Exception) {}
+        proc = null
+        writer = null
+        reader = null
+    }
+
+    /** Opens the root shell and loads helper functions. Must be called inside lock. */
+    private fun ensure() {
+        if (alive() && writer != null && reader != null) return
+        close()
+        val p = ProcessBuilder("su").redirectErrorStream(true).start()
+        proc = p
+        writer = BufferedWriter(OutputStreamWriter(p.outputStream))
+        reader = BufferedReader(InputStreamReader(p.inputStream))
+        val w = writer!!
+        w.write(INIT)
+        w.write("\necho ${MARK}0\n")
+        w.flush()
+        val r = reader!!
+        while (true) {
+            val line = r.readLine() ?: throw IOException("root shell closed (root denied?)")
+            if (line.startsWith(MARK)) break
+        }
+    }
+
+    /** Runs a command in the persistent root shell. */
+    fun su(cmd: String): Pair<Int, String> = synchronized(lock) {
+        var last = Pair(-1, "su unavailable")
+        for (attempt in 0..1) {
+            try {
+                ensure()
+                val w = writer!!
+                val r = reader!!
+                w.write(cmd)
+                w.write("\necho ${MARK}\$?\n")
+                w.flush()
+                val sb = StringBuilder()
+                while (true) {
+                    val line = r.readLine() ?: throw IOException("root shell closed")
+                    if (line.startsWith(MARK)) {
+                        val code = line.removePrefix(MARK).trim().toIntOrNull() ?: -1
+                        return@synchronized Pair(code, sb.toString().trim())
+                    }
+                    sb.append(line).append('\n')
+                }
+            } catch (e: Exception) {
+                last = Pair(-1, e.message ?: "error")
+                close()
+            }
+        }
+        last
+    }
+
+    /** Opens the root shell ahead of time so the first tap is instant too. */
+    fun warmUp() {
+        su("true")
+    }
+
+    fun shutdown() {
+        synchronized(lock) { close() }
+    }
 
     fun interfaces(): List<String> {
-        val (_, out) = su("ls /sys/class/net")
-        val list = out.split(Regex("\\s+"))
-            .filter { it.isNotBlank() && ifaceRegex.matches(it) }
-            .filter { !it.contains("ipa") && !it.contains("ctl") && !it.contains("mhi") }
-            .toMutableList()
-        val (_, r) = su("ip route get 8.8.8.8")
-        val m = Regex("dev\\s+(\\S+)").find(r)
-        val dev = m?.groupValues?.get(1)
-        if (dev != null && dev != "lo" && dev !in list) list.add(dev)
-        return list
+        val (_, out) = su("nd_list")
+        return out.split(Regex("\\s+")).filter { it.isNotBlank() }
     }
 
     /** Adds an outgoing delay. Returns true if at least one interface accepted it. */
-    fun enable(ms: Int): Boolean {
-        var ok = false
-        for (i in interfaces()) {
-            val (code, _) = su("tc qdisc replace dev $i root netem delay ${ms}ms")
-            if (code == 0) ok = true
-        }
-        return ok
-    }
+    fun enable(ms: Int): Boolean = su("nd_apply 'delay ${ms}ms'").first == 0
 
+    /** No Internet: drops all outgoing packets on every interface (Wi-Fi and mobile data). */
+    fun blockAll(): Boolean = su("nd_apply 'loss 100%'").first == 0
+
+    /** Removes delay / block. Internet goes back to normal. */
     fun disableAll(): String {
-        val sb = StringBuilder()
-        for (i in interfaces()) {
-            val (code, out) = su("tc qdisc del dev $i root")
-            sb.append("$i: ")
-                .append(if (code == 0) "delay removed" else "nothing to remove ($out)")
-                .append("\n")
-        }
-        if (sb.isEmpty()) sb.append("No network interface found")
-        return sb.toString().trim()
+        val (_, out) = su("nd_list; nd_clear")
+        return if (out.isBlank()) "No network interface found"
+        else "Cleared on: " + out.trim().split(Regex("\\s+")).joinToString(", ")
     }
 
     fun check(): String {

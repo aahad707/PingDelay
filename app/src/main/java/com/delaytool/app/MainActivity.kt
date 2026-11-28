@@ -17,6 +17,7 @@ import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
@@ -32,7 +33,6 @@ class MainActivity : Activity() {
     private val muted = Color.parseColor("#9AA0A6")
     private val danger = Color.parseColor("#E5484D")
 
-    private val segViews = ArrayList<TextView>()
     private val rows = arrayOfNulls<LinearLayout>(4)
 
     private val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
@@ -110,27 +110,52 @@ class MainActivity : Activity() {
 
     private fun buildIcons() {
         val c = card("FLOATING ICONS")
-        val hint = label("How many delay icons to show (a settings icon is always added)", 13f, muted)
-        hint.setPadding(0, dp(6), 0, dp(10))
+        val hint = label("Switch each delay icon on or off separately (a settings icon is always added)", 13f, muted)
+        hint.setPadding(0, dp(6), 0, dp(4))
         c.addView(hint)
 
-        val seg = LinearLayout(this)
-        seg.orientation = LinearLayout.HORIZONTAL
-        segViews.clear()
         for (n in 1..3) {
-            val t = label("$n", 18f, Color.WHITE, true)
-            t.gravity = Gravity.CENTER
-            t.setOnClickListener {
-                prefs.edit().putInt("mode", n).apply()
+            val r = LinearLayout(this)
+            r.orientation = LinearLayout.HORIZONTAL
+            r.gravity = Gravity.CENTER_VERTICAL
+            r.addView(label("Delay $n icon", 14f, Color.WHITE, true), LinearLayout.LayoutParams(0, WRAP, 1f))
+            val dsw = Switch(this)
+            dsw.isChecked = FloatingService.isOn(prefs, n)
+            dsw.thumbTintList = ColorStateList.valueOf(accent)
+            dsw.trackTintList = ColorStateList.valueOf(fieldColor)
+            dsw.setOnCheckedChangeListener { _, on ->
+                prefs.edit().putBoolean("en$n", on).apply()
                 styleSegments()
                 refreshService()
             }
-            segViews.add(t)
-            val lp = LinearLayout.LayoutParams(0, dp(48), 1f)
-            if (n < 3) lp.marginEnd = dp(8)
-            seg.addView(t, lp)
+            r.addView(dsw)
+            val rlp = LinearLayout.LayoutParams(MATCH, WRAP)
+            rlp.topMargin = dp(10)
+            c.addView(r, rlp)
         }
-        c.addView(seg)
+
+        val blockRow = LinearLayout(this)
+        blockRow.orientation = LinearLayout.HORIZONTAL
+        blockRow.gravity = Gravity.CENTER_VERTICAL
+        val blockText = LinearLayout(this)
+        blockText.orientation = LinearLayout.VERTICAL
+        blockText.addView(label("No Internet icon", 14f, Color.WHITE, true))
+        blockText.addView(
+            label("Tap = Wi-Fi and mobile data stop at once. Tap again = back to normal.", 12f, muted)
+        )
+        blockRow.addView(blockText, LinearLayout.LayoutParams(0, WRAP, 1f))
+        val sw = Switch(this)
+        sw.isChecked = prefs.getBoolean("block", true)
+        sw.thumbTintList = ColorStateList.valueOf(accent)
+        sw.trackTintList = ColorStateList.valueOf(fieldColor)
+        sw.setOnCheckedChangeListener { _, on ->
+            prefs.edit().putBoolean("block", on).apply()
+            refreshService()
+        }
+        blockRow.addView(sw)
+        val brlp = LinearLayout.LayoutParams(MATCH, WRAP)
+        brlp.topMargin = dp(18)
+        c.addView(blockRow, brlp)
 
         val btns = LinearLayout(this)
         btns.orientation = LinearLayout.HORIZONTAL
@@ -147,44 +172,102 @@ class MainActivity : Activity() {
     }
 
     private fun buildDelays() {
-        val c = card("DELAY PRESETS  (10 - 1440 ms)")
+        val c = card("DELAY PRESETS  (0 - 10000 ms)")
         for (i in 1..3) {
             rows[i] = addSeek(
-                c, "Delay $i", { "$it ms" }, 10, 1440, 10, "ms$i", FloatingService.DEFAULT_MS[i]
+                c, "Delay $i", { "$it ms" }, 0, 10000, 10, "ms$i", FloatingService.DEFAULT_MS[i]
             )
         }
+    }
+
+    private fun colorPicker(parent: LinearLayout, title: String, key: String, def: String, colors: List<String>) {
+        val cur = prefs.getInt(key, Color.parseColor(def))
+        val t = label(title, 14f, Color.WHITE, true)
+        t.setPadding(0, dp(16), 0, dp(8))
+        parent.addView(t)
+        val chipRow = LinearLayout(this)
+        chipRow.orientation = LinearLayout.HORIZONTAL
+        for (hex in colors) {
+            val col = Color.parseColor(hex)
+            val chip = View(this)
+            val g = GradientDrawable()
+            g.shape = GradientDrawable.OVAL
+            g.setColor(col)
+            g.setStroke(dp(if (col == cur) 3 else 1), if (col == cur) Color.WHITE else Color.parseColor("#4A4F5A"))
+            chip.background = g
+            chip.setOnClickListener {
+                prefs.edit().putInt(key, col).apply()
+                refreshService()
+                recreate()
+            }
+            val lp = LinearLayout.LayoutParams(dp(36), dp(36))
+            lp.marginEnd = dp(12)
+            chipRow.addView(chip, lp)
+        }
+        parent.addView(chipRow)
+    }
+
+    private fun segmented(parent: LinearLayout, title: String, key: String, names: List<String>, def: Int) {
+        val cur = prefs.getInt(key, def)
+        val t = label(title, 14f, Color.WHITE, true)
+        t.setPadding(0, dp(16), 0, dp(8))
+        parent.addView(t)
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        names.forEachIndexed { idx, name ->
+            val b = label(name, 13f, Color.WHITE, true)
+            b.gravity = Gravity.CENTER
+            b.background = rounded(if (idx == cur) accent else fieldColor, dp(10))
+            b.setOnClickListener {
+                prefs.edit().putInt(key, idx).apply()
+                refreshService()
+                recreate()
+            }
+            val lp = LinearLayout.LayoutParams(0, dp(40), 1f)
+            if (idx < names.size - 1) lp.marginEnd = dp(8)
+            row.addView(b, lp)
+        }
+        parent.addView(row)
+    }
+
+    private fun switchRow(parent: LinearLayout, title: String, sub: String, key: String, def: Boolean) {
+        val r = LinearLayout(this)
+        r.orientation = LinearLayout.HORIZONTAL
+        r.gravity = Gravity.CENTER_VERTICAL
+        val tx = LinearLayout(this)
+        tx.orientation = LinearLayout.VERTICAL
+        tx.addView(label(title, 14f, Color.WHITE, true))
+        tx.addView(label(sub, 12f, muted))
+        r.addView(tx, LinearLayout.LayoutParams(0, WRAP, 1f))
+        val sw = Switch(this)
+        sw.isChecked = prefs.getBoolean(key, def)
+        sw.thumbTintList = ColorStateList.valueOf(accent)
+        sw.trackTintList = ColorStateList.valueOf(fieldColor)
+        sw.setOnCheckedChangeListener { _, on ->
+            prefs.edit().putBoolean(key, on).apply()
+            refreshService()
+        }
+        r.addView(sw)
+        val lp = LinearLayout.LayoutParams(MATCH, WRAP)
+        lp.topMargin = dp(16)
+        parent.addView(r, lp)
     }
 
     private fun buildAppearance() {
         val c = card("APPEARANCE")
         addSeek(c, "Icon size", { "$it dp" }, 30, 120, 2, "size", 60)
         addSeek(c, "Opacity", { "$it%" }, 20, 100, 5, "alpha", 90)
+        addSeek(c, "Border thickness", { "$it dp" }, 0, 6, 1, "border", 2)
+        segmented(c, "Icon shape", "shape", listOf("Circle", "Rounded square"), 0)
 
-        val colorTitle = label("Accent color", 14f, Color.WHITE, true)
-        colorTitle.setPadding(0, dp(16), 0, dp(8))
-        c.addView(colorTitle)
+        colorPicker(c, "ON color (delay icons and app accent)", "accent", "#1DB954",
+            listOf("#1DB954", "#2D8CFF", "#E5484D", "#9B5DE5", "#FF8A00", "#F15BB5"))
+        colorPicker(c, "OFF color (idle icons)", "offcolor", "#3A3F4B",
+            listOf("#3A3F4B", "#000000", "#1E2A44", "#4B2E2E", "#2E4B3A", "#5C5C5C"))
+        colorPicker(c, "NO NET icon color when active", "blockcolor", "#E5484D",
+            listOf("#E5484D", "#FF8A00", "#9B5DE5", "#2D8CFF", "#F15BB5", "#FFFFFF"))
 
-        val chipRow = LinearLayout(this)
-        chipRow.orientation = LinearLayout.HORIZONTAL
-        val colors = listOf("#1DB954", "#2D8CFF", "#E5484D", "#9B5DE5", "#FF8A00", "#F15BB5")
-            .map { Color.parseColor(it) }
-        for (col in colors) {
-            val chip = View(this)
-            val g = GradientDrawable()
-            g.shape = GradientDrawable.OVAL
-            g.setColor(col)
-            if (col == accent) g.setStroke(dp(3), Color.WHITE)
-            chip.background = g
-            chip.setOnClickListener {
-                prefs.edit().putInt("accent", col).apply()
-                refreshService()
-                recreate()
-            }
-            val lp = LinearLayout.LayoutParams(dp(38), dp(38))
-            lp.marginEnd = dp(12)
-            chipRow.addView(chip, lp)
-        }
-        c.addView(chipRow)
+        switchRow(c, "Vibrate on tap", "Short haptic feedback when you tap an icon", "vib", false)
     }
 
     private fun buildTools() {
@@ -202,13 +285,26 @@ class MainActivity : Activity() {
 
         val lp2 = LinearLayout.LayoutParams(MATCH, dp(48))
         lp2.topMargin = dp(10)
-        c.addView(button("Force Reset Delay", fieldColor) {
+        c.addView(button("Force Reset (Delay / No Net)", fieldColor) {
             out.text = "Resetting..."
             Thread {
                 val r = NetShell.disableAll()
                 runOnUiThread { out.text = r }
             }.start()
         }, lp2)
+
+        val lp3 = LinearLayout.LayoutParams(MATCH, dp(48))
+        lp3.topMargin = dp(10)
+        c.addView(button("Reset icon positions", fieldColor) {
+            val e = prefs.edit()
+            for (k in 1..5) e.remove("bx$k").remove("by$k")
+            e.apply()
+            if (FloatingService.running) {
+                stopService(Intent(this, FloatingService::class.java))
+                root.postDelayed({ startBall() }, 400)
+            }
+            out.text = "Icon positions reset"
+        }, lp3)
 
         out = label("", 13f, muted)
         out.setPadding(0, dp(12), 0, 0)
@@ -217,7 +313,8 @@ class MainActivity : Activity() {
         val note = label(
             "Delay is added to outgoing traffic, so your ping rises by about the selected amount. " +
                     "Only one delay is active at a time: tapping another icon switches to it, " +
-                    "and tapping the active icon turns it off.",
+                    "and tapping the active icon turns it off. The NO NET icon cuts all outgoing " +
+                    "internet (Wi-Fi and data) until you tap it again.",
             12f, muted
         )
         note.setPadding(dp(4), dp(18), dp(4), 0)
@@ -225,12 +322,8 @@ class MainActivity : Activity() {
     }
 
     private fun styleSegments() {
-        val mode = prefs.getInt("mode", 3).coerceIn(1, 3)
-        for ((idx, t) in segViews.withIndex()) {
-            t.background = rounded(if (idx + 1 == mode) accent else fieldColor, dp(10))
-        }
         for (i in 1..3) {
-            rows[i]?.alpha = if (i <= mode) 1f else 0.35f
+            rows[i]?.alpha = if (FloatingService.isOn(prefs, i)) 1f else 0.35f
         }
     }
 

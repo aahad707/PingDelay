@@ -27,7 +27,7 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 class FloatingService : Service() {
@@ -36,15 +36,22 @@ class FloatingService : Service() {
         @Volatile
         var running = false
         val DEFAULT_MS = intArrayOf(0, 100, 250, 500)
+        const val SETTINGS = 4
+        const val BLOCK = 5
+
+        /** Is delay icon i (1..3) switched on in settings? Old 'mode' value is the default. */
+        fun isOn(p: SharedPreferences, i: Int): Boolean =
+            p.getBoolean("en$i", i <= p.getInt("mode", 3))
     }
 
     private lateinit var wm: WindowManager
     private lateinit var prefs: SharedPreferences
 
-    // index 1..3 = delay icons, 4 = settings icon
-    private val balls = arrayOfNulls<TextView>(5)
-    private val lps = arrayOfNulls<WindowManager.LayoutParams>(5)
+    // index 1..3 = delay icons, 4 = settings icon, 5 = No Internet icon
+    private val balls = arrayOfNulls<TextView>(6)
+    private val lps = arrayOfNulls<WindowManager.LayoutParams>(6)
     private val labels = arrayOfNulls<TextView>(4)
+    private val chips = arrayOfNulls<TextView>(6)
     private var panel: LinearLayout? = null
     private var panelLp: WindowManager.LayoutParams? = null
 
@@ -53,7 +60,9 @@ class FloatingService : Service() {
 
     @Volatile
     private var appliedMs = 0
-    private val busy = AtomicBoolean(false)
+
+    // one worker keeps root commands in tap order, off the main thread
+    private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
     private fun msOf(i: Int) = prefs.getInt("ms$i", DEFAULT_MS[i])
@@ -62,11 +71,11 @@ class FloatingService : Service() {
 
     private val reapply = Runnable {
         val a = active
-        if (a > 0) {
+        if (a in 1..3) {
             val ms = msOf(a)
             if (ms != appliedMs) {
                 appliedMs = ms
-                Thread { NetShell.enable(ms) }.start()
+                io.execute { NetShell.enable(ms) }
             }
         }
     }
@@ -84,6 +93,7 @@ class FloatingService : Service() {
         prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         startFg()
+        io.execute { NetShell.warmUp() }
         if (Settings.canDrawOverlays(this)) {
             syncBalls()
             styleAll()
@@ -109,8 +119,12 @@ class FloatingService : Service() {
         running = false
         main.removeCallbacks(reapply)
         hidePanel()
-        for (i in 1..4) removeBall(i)
-        Thread { NetShell.disableAll() }.start()
+        for (i in 1..5) removeBall(i)
+        io.execute {
+            NetShell.disableAll()
+            NetShell.shutdown()
+        }
+        io.shutdown()
         super.onDestroy()
     }
 
@@ -156,14 +170,17 @@ class FloatingService : Service() {
     // ---------------------------------------------------------------- icons
 
     private fun syncBalls() {
-        val n = prefs.getInt("mode", 3).coerceIn(1, 3)
         for (i in 1..3) {
-            if (i <= n) ensureBall(i) else removeBall(i)
+            if (isOn(prefs, i)) ensureBall(i) else removeBall(i)
         }
-        ensureBall(4)
-        if (active > n) {
+        ensureBall(SETTINGS)
+        val showBlock = prefs.getBoolean("block", true)
+        if (showBlock) ensureBall(BLOCK) else removeBall(BLOCK)
+        val a = active
+        if ((a in 1..3 && !isOn(prefs, a)) || (a == BLOCK && !showBlock)) {
             active = 0
-            Thread { NetShell.disableAll() }.start()
+            appliedMs = 0
+            io.execute { NetShell.disableAll() }
         }
     }
 
@@ -261,18 +278,31 @@ class FloatingService : Service() {
         val acc = accent()
 
         val bg = GradientDrawable()
-        bg.shape = GradientDrawable.OVAL
-        if (i == 4) {
+        if (prefs.getInt("shape", 0) == 1) {
+            bg.shape = GradientDrawable.RECTANGLE
+            bg.cornerRadius = px * 0.28f
+        } else {
+            bg.shape = GradientDrawable.OVAL
+        }
+        val off = prefs.getInt("offcolor", Color.parseColor("#3A3F4B"))
+        val blockCol = prefs.getInt("blockcolor", Color.parseColor("#E5484D"))
+        val bw = dp(prefs.getInt("border", 2))
+        if (i == SETTINGS) {
             bg.setColor(Color.parseColor("#2A2F3A"))
-            bg.setStroke(dp(2), acc)
+            if (bw > 0) bg.setStroke(bw, acc)
             tv.text = "\u2699"
             tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, px * 0.5f)
+        } else if (i == BLOCK) {
+            bg.setColor(if (active == BLOCK) blockCol else off)
+            if (bw > 0) bg.setStroke(bw, Color.WHITE)
+            tv.text = "NO\nNET"
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, px * 0.26f)
         } else {
             val ms = msOf(i)
-            bg.setColor(if (active == i) acc else Color.parseColor("#3A3F4B"))
-            bg.setStroke(dp(2), Color.WHITE)
+            bg.setColor(if (active == i) acc else off)
+            if (bw > 0) bg.setStroke(bw, Color.WHITE)
             tv.text = "$ms\nms"
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, px * (if (ms >= 1000) 0.22f else 0.26f))
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, px * (if (ms >= 10000) 0.19f else if (ms >= 1000) 0.22f else 0.26f))
         }
         tv.background = bg
         tv.alpha = alpha / 100f
@@ -283,48 +313,58 @@ class FloatingService : Service() {
     }
 
     private fun styleAll() {
-        for (i in 1..4) styleBall(i)
+        for (i in 1..5) styleBall(i)
         updateLabels()
     }
 
     private fun onTap(i: Int) {
-        if (i == 4) {
+        if (prefs.getBoolean("vib", false)) {
+            @Suppress("DEPRECATION")
+            balls[i]?.performHapticFeedback(
+                android.view.HapticFeedbackConstants.LONG_PRESS,
+                android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+            )
+        }
+        if (i == SETTINGS) {
             if (panel == null) showPanel() else hidePanel()
         } else {
             toggleDelay(i)
         }
     }
 
-    /** Tapping an icon turns its delay on. Tapping the active icon turns it off.
-     *  Tapping a different icon while one is on switches to the new delay. */
+    /** Tapping an icon turns it on. Tapping the active icon turns it off.
+     *  Tapping another icon while one is on switches to it.
+     *  The icon changes instantly; the root command runs in the background. */
     private fun toggleDelay(i: Int) {
-        if (!busy.compareAndSet(false, true)) return
+        val turningOff = active == i
+        active = if (turningOff) 0 else i
+        appliedMs = if (turningOff || i == BLOCK) 0 else msOf(i)
+        styleAll()
+
         val ms = msOf(i)
-        Thread {
-            var failed = false
-            if (active == i) {
-                NetShell.disableAll()
-                active = 0
-            } else {
-                if (NetShell.enable(ms)) {
-                    active = i
-                    appliedMs = ms
-                } else {
-                    failed = true
+        io.execute {
+            val ok = when {
+                turningOff -> {
+                    NetShell.disableAll()
+                    true
                 }
+                i == BLOCK -> NetShell.blockAll()
+                else -> NetShell.enable(ms)
             }
-            main.post {
-                styleAll()
-                if (failed) {
+            if (!ok) {
+                main.post {
+                    if (active == i) {
+                        active = 0
+                        styleAll()
+                    }
                     Toast.makeText(
                         this,
-                        "Could not apply delay. Open the app and run Kernel Support Check.",
+                        "Could not apply. Open the app and run Kernel Support Check.",
                         Toast.LENGTH_LONG
                     ).show()
                 }
-                busy.set(false)
             }
-        }.start()
+        }
     }
 
     // ---------------------------------------------------------------- live panel
@@ -332,6 +372,22 @@ class FloatingService : Service() {
     private fun updateLabels() {
         for (i in 1..3) {
             labels[i]?.text = "Delay $i:  ${msOf(i)} ms" + (if (active == i) "   \u25CF ON" else "")
+        }
+    }
+
+    private fun updateChips() {
+        for (i in 1..3) {
+            val c = chips[i] ?: continue
+            val on = isOn(prefs, i)
+            c.text = if (on) "ICON ON" else "ICON OFF"
+            c.setTextColor(Color.WHITE)
+            c.background = rounded(if (on) accent() else Color.parseColor("#3A3F4B"), dp(8))
+        }
+        chips[BLOCK]?.let { c ->
+            val on = prefs.getBoolean("block", true)
+            c.text = if (on) "ICON ON" else "ICON OFF"
+            c.setTextColor(Color.WHITE)
+            c.background = rounded(if (on) accent() else Color.parseColor("#3A3F4B"), dp(8))
         }
     }
 
@@ -349,8 +405,6 @@ class FloatingService : Service() {
     private fun showPanel() {
         if (panel != null) return
         val acc = accent()
-        val n = prefs.getInt("mode", 3).coerceIn(1, 3)
-
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
         box.setPadding(dp(14), dp(8), dp(14), dp(14))
@@ -415,14 +469,33 @@ class FloatingService : Service() {
             }
         }
 
-        for (i in 1..n) {
+        for (i in 1..3) {
+            val head = LinearLayout(this)
+            head.orientation = LinearLayout.HORIZONTAL
+            head.gravity = Gravity.CENTER_VERTICAL
+            head.setPadding(0, dp(10), 0, dp(2))
+
             val lab = TextView(this)
             lab.setTextColor(Color.WHITE)
             lab.textSize = 14f
             lab.typeface = Typeface.DEFAULT_BOLD
-            lab.setPadding(0, dp(10), 0, dp(2))
             labels[i] = lab
-            box.addView(lab)
+            head.addView(lab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+            val chip = TextView(this)
+            chip.textSize = 11f
+            chip.typeface = Typeface.DEFAULT_BOLD
+            chip.gravity = Gravity.CENTER
+            chip.setPadding(dp(10), dp(5), dp(10), dp(5))
+            chips[i] = chip
+            chip.setOnClickListener {
+                prefs.edit().putBoolean("en$i", !isOn(prefs, i)).apply()
+                syncBalls()
+                styleAll()
+                updateChips()
+            }
+            head.addView(chip)
+            box.addView(head)
 
             val row = LinearLayout(this)
             row.orientation = LinearLayout.HORIZONTAL
@@ -431,13 +504,13 @@ class FloatingService : Service() {
             val minus = stepButton("\u2212")
             val plus = stepButton("+")
             val seek = SeekBar(this)
-            seek.max = 143
-            seek.progress = (msOf(i) - 10) / 10
+            seek.max = 1000
+            seek.progress = msOf(i) / 10
             seek.progressTintList = ColorStateList.valueOf(acc)
             seek.thumbTintList = ColorStateList.valueOf(acc)
             seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, progress: Int, fromUser: Boolean) {
-                    prefs.edit().putInt("ms$i", 10 + progress * 10).apply()
+                    prefs.edit().putInt("ms$i", progress * 10).apply()
                     styleBall(i)
                     updateLabels()
                     if (active == i) scheduleReapply()
@@ -447,7 +520,7 @@ class FloatingService : Service() {
                 override fun onStopTrackingTouch(s: SeekBar?) {}
             })
             minus.setOnClickListener { seek.progress = (seek.progress - 1).coerceAtLeast(0) }
-            plus.setOnClickListener { seek.progress = (seek.progress + 1).coerceAtMost(143) }
+            plus.setOnClickListener { seek.progress = (seek.progress + 1).coerceAtMost(1000) }
 
             row.addView(minus)
             row.addView(seek, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -455,8 +528,33 @@ class FloatingService : Service() {
             box.addView(row)
         }
 
+        val bhead = LinearLayout(this)
+        bhead.orientation = LinearLayout.HORIZONTAL
+        bhead.gravity = Gravity.CENTER_VERTICAL
+        bhead.setPadding(0, dp(14), 0, 0)
+        val blab = TextView(this)
+        blab.text = "No Internet icon"
+        blab.setTextColor(Color.WHITE)
+        blab.textSize = 14f
+        blab.typeface = Typeface.DEFAULT_BOLD
+        bhead.addView(blab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val bchip = TextView(this)
+        bchip.textSize = 11f
+        bchip.typeface = Typeface.DEFAULT_BOLD
+        bchip.gravity = Gravity.CENTER
+        bchip.setPadding(dp(10), dp(5), dp(10), dp(5))
+        chips[BLOCK] = bchip
+        bchip.setOnClickListener {
+            prefs.edit().putBoolean("block", !prefs.getBoolean("block", true)).apply()
+            syncBalls()
+            styleAll()
+            updateChips()
+        }
+        bhead.addView(bchip)
+        box.addView(bhead)
+
         val off = TextView(this)
-        off.text = "TURN OFF DELAY"
+        off.text = "TURN OFF / RESTORE NORMAL"
         off.gravity = Gravity.CENTER
         off.setTextColor(Color.WHITE)
         off.typeface = Typeface.DEFAULT_BOLD
@@ -465,7 +563,8 @@ class FloatingService : Service() {
         off.setPadding(0, dp(10), 0, dp(10))
         off.setOnClickListener {
             active = 0
-            Thread { NetShell.disableAll() }.start()
+            appliedMs = 0
+            io.execute { NetShell.disableAll() }
             styleAll()
         }
         val olp = LinearLayout.LayoutParams(
@@ -494,6 +593,7 @@ class FloatingService : Service() {
             panelLp = null
         }
         updateLabels()
+        updateChips()
     }
 
     private fun hidePanel() {
@@ -506,5 +606,6 @@ class FloatingService : Service() {
         panel = null
         panelLp = null
         for (i in 0..3) labels[i] = null
+        for (i in 0..5) chips[i] = null
     }
 }
