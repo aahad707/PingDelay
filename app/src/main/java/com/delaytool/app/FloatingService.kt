@@ -65,7 +65,7 @@ class FloatingService : Service() {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
-    private fun msOf(i: Int) = prefs.getInt("ms$i", DEFAULT_MS[i])
+    private fun msOf(i: Int): Int = if (i in 1..3) prefs.getInt("ms$i", DEFAULT_MS[i]) else 0
     private fun accent() = prefs.getInt("accent", Color.parseColor("#1DB954"))
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
